@@ -1,0 +1,82 @@
+name: Compare WebDAV fixtures
+on:
+  push:
+    branches: [verify/blood-dav]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'eonist/termera'
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    name: WebDAV mutation interoperability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Load pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Install build and fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev python3-venv
+
+      - name: Start a disposable loopback WebDAV fixture
+        run: |
+          set -euo pipefail
+          fixture=$(mktemp -d /tmp/termera-webdav.XXXXXX)
+          printf 'TERMERA_WEBDAV_LOG=%s\n' "$fixture/server.log" >> "$GITHUB_ENV"
+          python3 -m venv "$fixture/venv"
+          "$fixture/venv/bin/pip" install --quiet 'wsgidav==4.4.1' 'cheroot==11.1.2'
+          mkdir -p "$fixture/root"
+          "$fixture/venv/bin/wsgidav" \
+            --host 127.0.0.1 --port 8080 --root "$fixture/root" --auth=anonymous \
+            >"$fixture/server.log" 2>&1 &
+
+          echo "REF_PID=$!" >> "$GITHUB_ENV"
+          for _ in $(seq 1 100); do
+            if curl -fsS -X PROPFIND -H 'Depth: 0' http://127.0.0.1:8080/ >/dev/null 2>&1; then
+              printf 'TERMERA_WEBDAV_URL=http://127.0.0.1:8080/\n' >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 0.1
+          done
+          echo 'WsgiDAV did not start' >&2
+          cat "$fixture/server.log" >&2 || true
+          exit 1
+
+      - name: Start disposable blood-dav
+        id: dav
+        uses: blood-labs/setup-blood-dav@679af1770899fdbd85b143e28bbdd443ec05e45f # v1.0.0
+      - name: Compare both unchanged suites
+        env:
+          CANDIDATE: ${{ steps.dav.outputs.url }}
+        run: |
+          set -euo pipefail
+          reference=$TERMERA_WEBDAV_URL
+          candidate_pid=$(pgrep -x blood-dav)
+          ticks() { awk '{print $14+$15}' "/proc/$1/stat"; }
+          getconf CLK_TCK
+          cargo test --locked -p termera-test-fixtures --test webdav --test sync --no-run
+          for target in reference candidate candidate reference; do
+            if [[ $target == reference ]]; then
+              export TERMERA_WEBDAV_URL="$reference"
+              pid=$REF_PID
+            else
+              export TERMERA_WEBDAV_URL="$CANDIDATE"
+              pid=$candidate_pid
+            fi
+            start=$(ticks "$pid")
+            for i in {1..3}; do
+              cargo test --locked -q -p termera-test-fixtures --test webdav mutates_a_real_webdav_collection -- --ignored | tee "$RUNNER_TEMP/result"
+              grep -q '1 passed' "$RUNNER_TEMP/result"
+              cargo test --locked -q -p termera-test-fixtures --test sync webdav_revision_store_round_trips -- --ignored | tee "$RUNNER_TEMP/result"
+              grep -q '1 passed' "$RUNNER_TEMP/result"
+            done
+            echo "$target server CPU ticks for 3 pairs: $(( $(ticks "$pid") - start ))"
+          done
