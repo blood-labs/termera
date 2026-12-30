@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   compare:
-    if: github.repository == 'eonist/termera'
+    if: github.repository == 'blood-labs/termera'
     env:
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_PROFILE_DEV_DEBUG: 0
